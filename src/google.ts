@@ -1,0 +1,25 @@
+import {db,getMeta,setMeta} from './db'
+import {fromRow,HEADERS,type ReviewEvent} from './model'
+import {uniqueEvents,eventsToUpload} from './srs'
+import {replay,replayFsrs} from './srs'
+import {googleErrorMessage,valuesUrl,type ValuesAction} from './sheets-api'
+const sheetId=import.meta.env.VITE_SPREADSHEET_ID||''
+const scope='https://www.googleapis.com/auth/spreadsheets'
+let token=''
+declare global {interface Window {google?:{accounts:{oauth2:{initTokenClient:(options:{client_id:string;scope:string;callback:(r:{access_token?:string;error?:string})=>void})=>{requestAccessToken:(o?:{prompt?:string})=>void}}}}}}
+export const signedIn=()=>Boolean(token)
+export function signOut(){token=''}
+export async function authorize():Promise<void>{const clientId=import.meta.env.VITE_GOOGLE_CLIENT_ID;if(!clientId||!sheetId)throw new Error('請先設定 VITE_GOOGLE_CLIENT_ID 與 VITE_SPREADSHEET_ID');if(!window.google){await new Promise<void>((resolve,reject)=>{const script=document.createElement('script');script.src='https://accounts.google.com/gsi/client';script.onload=()=>resolve();script.onerror=()=>reject(new Error('無法載入 Google 登入服務'));document.head.append(script)})}await new Promise<void>((resolve,reject)=>{const client=window.google!.accounts.oauth2.initTokenClient({client_id:clientId,scope,callback:r=>{if(r.access_token){token=r.access_token;resolve()}else reject(new Error(r.error||'授權未完成'))}});client.requestAccessToken({prompt:''})})}
+async function request(range:string,query:Record<string,string>={},init:RequestInit={},action?:ValuesAction){
+  if(!token)throw new Error('請先連結 Google 帳號')
+  const url=valuesUrl(sheetId,range,query,action)
+  const res=await fetch(url,{...init,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json',...init.headers}})
+  if(res.status===401){token='';throw new Error('Google 授權已過期，請重新登入；本地紀錄已保留')}
+  if(!res.ok)throw new Error(`Google Sheets ${res.status}（${range}${action?':'+action:''}）：${await googleErrorMessage(res)}`)
+  return res.json()
+}
+async function read(range:string):Promise<string[][]>{const r=await request(range,{majorDimension:'ROWS'});return r.values||[]}
+async function append(range:string,rows:string[][]){if(!rows.length)return;await request(range,{valueInputOption:'RAW',insertDataOption:'INSERT_ROWS'},{method:'POST',body:JSON.stringify({values:rows})},'append')}
+function parseEvents(rows:string[][]):ReviewEvent[]{return rows.slice(1).filter(r=>r[0]&&r[1]).map(r=>({eventId:r[0],wordId:r[1],at:r[2],mode:r[3]==='quiz'?'quiz':'flashcard',rating:(['Again','Hard','Good','Easy'].includes(r[4])?r[4]:'Again') as ReviewEvent['rating'],correct:r[5]==='TRUE'||r[5]==='true',deviceId:r[6]||'',algorithm:r[7]==='fsrs-v1'?'fsrs-v1':'srs-v1'}))}
+export async function sync(){if(!navigator.onLine)throw new Error('目前離線，紀錄會保留在裝置中');if(!token)await authorize();const [vRows,lRows]=await Promise.all([read('Vocabulary!A1:Q1000'),read("'Review Logs'!A1:H10000")]);if(vRows[0]?.join('|')!==HEADERS.join('|'))throw new Error('Vocabulary 欄位與預期不同，已停止同步');if(lRows[0]?.[7]&&lRows[0][7]!=='Algorithm Version')throw new Error('Review Logs 第 8 欄已被使用，停止同步');if(!lRows[0]?.[7])await request("'Review Logs'!H1",{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:[['Algorithm Version']]})});const words=vRows.slice(1).filter(r=>r[0]).map(fromRow);const cloudEvents=parseEvents(lRows);const local=await db.events.toArray();const pending=eventsToUpload(local,cloudEvents);if(pending.length)await append("'Review Logs'!A1:H10000",pending.map(e=>[e.eventId,e.wordId,e.at,e.mode,e.rating,String(e.correct).toUpperCase(),e.deviceId,e.algorithm]));const confirmed=await read("'Review Logs'!A1:H10000");const confirmedEvents=parseEvents(confirmed);const confirmedIds=new Set(confirmedEvents.map(e=>e.eventId));const merged=uniqueEvents([...confirmedEvents,...local]);const algorithm=(await getMeta('algorithm'))==='fsrs-v1'?'fsrs-v1':'srs-v1';const progressRows=words.map(w=>{const p=algorithm==='fsrs-v1'?replayFsrs(w.id,confirmedEvents):replay(w.id,confirmedEvents);return [w.id,p.status,String(p.reviewCount),String(p.correctCount),String(p.incorrectCount),p.lastReviewed||'',p.nextReview||'',String(p.intervalDays)]});if(progressRows.length)await request("'Review Progress'!A2:H"+(progressRows.length+1),{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:progressRows})});await db.transaction('rw',db.words,db.events,db.meta,async()=>{const old=await db.words.toArray();const favorites=new Map(old.map(w=>[w.id,w.favorite]));await db.words.bulkPut(words.map(w=>({...w,favorite:favorites.get(w.id)||false})));await db.events.bulkPut(merged);await setMeta('lastSync',new Date().toISOString());await setMeta('cloudEventIds',JSON.stringify([...confirmedIds]))});return {words:words.length,uploaded:pending.length}}
+export async function pendingCount(){const saved=JSON.parse(await getMeta('cloudEventIds')||'[]') as string[];const ids=new Set(saved);return (await db.events.toArray()).filter(e=>!ids.has(e.eventId)).length}

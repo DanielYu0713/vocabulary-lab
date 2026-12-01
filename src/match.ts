@@ -1,0 +1,6 @@
+import type { Word } from './model'
+export const normalize=(value:string)=>value.normalize('NFKC').toLowerCase().replace(/[’‘`´]/g,"'").replace(/[‐‑‒–—]/g,'-').replace(/\s+/g,' ').trim().replace(/^[\s.,;:!?"'()]+|[\s.,;:!?"'()]+$/g,'')
+const forms=(s:string)=>s.split(/[,;\n/]+/).map(normalize).filter(Boolean)
+const singular=(s:string)=>s.endsWith('ies')?s.slice(0,-3)+'y':s.endsWith('ches')||s.endsWith('shes')||s.endsWith('sses')||s.endsWith('xes')?s.slice(0,-2):s.endsWith('s')&&!s.endsWith('ss')?s.slice(0,-1):s
+export type Match={kind:'exact'|'variant'|'related';word:Word}
+export function matchWord(input:string,words:Word[]):Match[] {const key=normalize(input);if(!key)return []; const result:Match[]=[];for(const word of words){const canonical=normalize(word.key||word.term);const variants=[...forms(word.base),...forms(word.aliases)];if(key===canonical||key===normalize(word.term))result.push({kind:'exact',word});else if(variants.includes(key)||(!key.includes(' ')&&!canonical.includes(' ')&&singular(key)===singular(canonical)))result.push({kind:'variant',word});else if(forms(word.family).some(f=>f===key||f.split(/\s*[=（(]/)[0]===key))result.push({kind:'related',word})}return result.sort((a,b)=>({exact:0,variant:1,related:2})[a.kind]-({exact:0,variant:1,related:2})[b.kind])}

@@ -1,0 +1,11 @@
+import type {Word} from './model'
+import {db,isMock,setMeta} from './db'
+export const mockWords:Word[]=[
+{id:'mock:invoice',term:'invoice',key:'invoice',base:'',aliases:'invoices',pos:'名詞',meaning:'發票、請款單',examples:'Please send the invoice by Friday.\n請於星期五前寄出發票。',priority:'高',context:'虛構商務情境',collocations:'issue an invoice = 開立發票',family:'',notes:'示範資料',article:'Mock article',dateHeading:'8/17',sourceUrl:'',rawNote:''},
+{id:'mock:benchmark',term:'benchmark',key:'benchmark',base:'benchmark',aliases:'benchmarks',pos:'名詞',meaning:'基準、標竿',examples:'The company set a new benchmark for service.\n公司為服務樹立了新標竿。',priority:'高',context:'商務',collocations:'set a benchmark = 設立標竿',family:'',notes:'',article:'Mock article',dateHeading:'8/18',sourceUrl:'',rawNote:''},
+{id:'mock:authorized',term:'authorized',key:'authorized',base:'authorize',aliases:'authorised',pos:'形容詞',meaning:'經授權的',examples:'Only authorized staff may enter this area.\n只有授權員工可進入此區。',priority:'中高',context:'工作場所',collocations:'authorized personnel = 授權人員',family:'authorization = 授權',notes:'',article:'Mock article',dateHeading:'8/19',sourceUrl:'',rawNote:''},
+{id:'mock:innovation',term:'innovation',key:'innovation',base:'',aliases:'',pos:'名詞',meaning:'創新',examples:'Innovation drives growth.\n創新帶動成長。',priority:'高',context:'商業',collocations:'product innovation = 產品創新',family:'innovative = 創新的',notes:'',article:'Mock article',dateHeading:'8/19',sourceUrl:'',rawNote:''},
+{id:'mock:acquire-a-stake',term:'acquire a stake',key:'acquire a stake',base:'',aliases:'',pos:'片語',meaning:'取得股份',examples:'The firm acquired a stake in the startup.\n該公司取得新創公司的股份。',priority:'中',context:'投資',collocations:'',family:'',notes:'',article:'Mock article',dateHeading:'8/20',sourceUrl:'',rawNote:''},
+{id:'mock:acquire',term:'acquire',key:'acquire',base:'',aliases:'',pos:'動詞',meaning:'取得、收購',examples:'The company plans to acquire new clients.\n公司計畫取得新客戶。',priority:'很高',context:'商業',collocations:'acquire a company = 收購公司',family:'acquisition = 收購',notes:'',article:'Mock article',dateHeading:'8/20',sourceUrl:'',rawNote:''},
+]
+export async function seedMock(){if(isMock&&await db.words.count()===0){await db.words.bulkPut(mockWords);await setMeta('lastSync','示範資料')}}

@@ -1,0 +1,48 @@
+name: Deploy PWA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Validate Pages configuration
+        env:
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_SPREADSHEET_ID: ${{ vars.VITE_SPREADSHEET_ID }}
+        run: |
+          test "${{ github.event.repository.name }}" = "vocabulary-lab" || { echo "Repository name must be vocabulary-lab for the configured Pages path"; exit 1; }
+          test -n "$VITE_GOOGLE_CLIENT_ID" || { echo "Missing Actions variable VITE_GOOGLE_CLIENT_ID"; exit 1; }
+          test -n "$VITE_SPREADSHEET_ID" || { echo "Missing Actions variable VITE_SPREADSHEET_ID"; exit 1; }
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build
+        env:
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_SPREADSHEET_ID: ${{ vars.VITE_SPREADSHEET_ID }}
+          VITE_MOCK_MODE: 'false'
+          VITE_BASE_PATH: /vocabulary-lab/
+      - run: npm run verify:deploy
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
