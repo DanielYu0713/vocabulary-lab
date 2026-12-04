@@ -1,10 +1,10 @@
-import {readFileSync,readdirSync} from 'node:fs'
+import {readFileSync,readdirSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 
 const base='/vocabulary-lab/'
 const html=readFileSync('dist/index.html','utf8')
 const manifest=JSON.parse(readFileSync('dist/manifest.webmanifest','utf8'))
-const registration=readFileSync('dist/registerSW.js','utf8')
+const registration=existsSync('dist/registerSW.js')?readFileSync('dist/registerSW.js','utf8'):''
 const worker=readFileSync('dist/sw.js','utf8')
 const js=readdirSync('dist/assets').filter(name=>name.endsWith('.js')).map(name=>readFileSync(join('dist/assets',name),'utf8')).join('\n')
 const iconDimensions=size=>{
@@ -21,7 +21,7 @@ const checks={
   pwaLanguage:manifest.lang==='zh-TW',
   pwaIcons:[192,512].every(size=>manifest.icons?.some(icon=>icon.src===`${base}icon-${size}.png`&&icon.sizes===`${size}x${size}`)&&iconDimensions(size)),
   pwaSvgIcon:manifest.icons?.some(icon=>icon.src===`${base}icon.svg`),
-  serviceWorkerRegistration:registration.includes(`register('${base}sw.js', { scope: '${base}' })`),
+  serviceWorkerRegistration:registration.includes(`register('${base}sw.js', { scope: '${base}' })`)||js.includes(`"${base}sw.js",{scope:"${base}"`),
   offlineShell:['index.html','icon.svg','icon-192.png','icon-512.png','manifest.webmanifest'].every(name=>worker.includes(`url:"${name}"`)),
   offlineNavigation:worker.includes(`createHandlerBoundToURL("${base}index.html")`),
   noMockWords:!js.includes('mock:invoice')&&!js.includes('Mock article'),

@@ -1,7 +1,7 @@
 import {describe,expect,it} from 'vitest'
 import {googleErrorMessage,valuesUrl} from './sheets-api'
 
-const id='1Ig9Vii6M9ODY22CH1OJyGTm1lTEJjK3ht5uDNQQWHsI'
+const id='test_spreadsheet_id_0123456789'
 
 describe('Google Sheets values API URL',()=>{
   it('encodes the A1 range while keeping append as a literal method suffix',()=>{

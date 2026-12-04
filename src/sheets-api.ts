@@ -1,4 +1,6 @@
 export type ValuesAction = 'append'
+export const VOCAB_RANGE='Vocabulary!A:Q'
+export const REVIEW_LOGS_RANGE="'Review Logs'!A:H"
 
 /** Google Sheets uses a literal `:append` after the encoded A1 range. */
 export function valuesUrl(spreadsheetId:string,range:string,query:Record<string,string>={},action?:ValuesAction):string {

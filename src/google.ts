@@ -1,8 +1,12 @@
-import {db,getMeta,setMeta} from './db'
+import {db,getMeta,setMeta,waitForLearningSettings} from './db'
 import {fromRow,HEADERS,type ReviewEvent} from './model'
 import {uniqueEvents,eventsToUpload} from './srs'
-import {replay,replayFsrs} from './srs'
-import {googleErrorMessage,valuesUrl,type ValuesAction} from './sheets-api'
+import {replayFsrs} from './srs'
+import {googleErrorMessage,valuesUrl,REVIEW_LOGS_RANGE,type ValuesAction} from './sheets-api'
+import {REVIEW_LOG_HEADERS,LEARNING_SETTINGS_HEADERS,VOCABULARY_HEADERS} from './schema'
+import {planSettingsSync} from './settings-sync'
+import {planSchemaMigration,type SettingsMigrationReport,type SheetSnapshot} from './migration'
+import {syncCollections,validateCollectionsSchema} from './collection-sync'
 const sheetId=import.meta.env.VITE_SPREADSHEET_ID||''
 const scope='https://www.googleapis.com/auth/spreadsheets'
 let token=''
@@ -20,6 +24,83 @@ async function request(range:string,query:Record<string,string>={},init:RequestI
 }
 async function read(range:string):Promise<string[][]>{const r=await request(range,{majorDimension:'ROWS'});return r.values||[]}
 async function append(range:string,rows:string[][]){if(!rows.length)return;await request(range,{valueInputOption:'RAW',insertDataOption:'INSERT_ROWS'},{method:'POST',body:JSON.stringify({values:rows})},'append')}
-function parseEvents(rows:string[][]):ReviewEvent[]{return rows.slice(1).filter(r=>r[0]&&r[1]).map(r=>({eventId:r[0],wordId:r[1],at:r[2],mode:r[3]==='quiz'?'quiz':'flashcard',rating:(['Again','Hard','Good','Easy'].includes(r[4])?r[4]:'Again') as ReviewEvent['rating'],correct:r[5]==='TRUE'||r[5]==='true',deviceId:r[6]||'',algorithm:r[7]==='fsrs-v1'?'fsrs-v1':'srs-v1'}))}
-export async function sync(){if(!navigator.onLine)throw new Error('目前離線，紀錄會保留在裝置中');if(!token)await authorize();const [vRows,lRows]=await Promise.all([read('Vocabulary!A1:Q1000'),read("'Review Logs'!A1:H10000")]);if(vRows[0]?.join('|')!==HEADERS.join('|'))throw new Error('Vocabulary 欄位與預期不同，已停止同步');if(lRows[0]?.[7]&&lRows[0][7]!=='Algorithm Version')throw new Error('Review Logs 第 8 欄已被使用，停止同步');if(!lRows[0]?.[7])await request("'Review Logs'!H1",{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:[['Algorithm Version']]})});const words=vRows.slice(1).filter(r=>r[0]).map(fromRow);const cloudEvents=parseEvents(lRows);const local=await db.events.toArray();const pending=eventsToUpload(local,cloudEvents);if(pending.length)await append("'Review Logs'!A1:H10000",pending.map(e=>[e.eventId,e.wordId,e.at,e.mode,e.rating,String(e.correct).toUpperCase(),e.deviceId,e.algorithm]));const confirmed=await read("'Review Logs'!A1:H10000");const confirmedEvents=parseEvents(confirmed);const confirmedIds=new Set(confirmedEvents.map(e=>e.eventId));const merged=uniqueEvents([...confirmedEvents,...local]);const algorithm=(await getMeta('algorithm'))==='fsrs-v1'?'fsrs-v1':'srs-v1';const progressRows=words.map(w=>{const p=algorithm==='fsrs-v1'?replayFsrs(w.id,confirmedEvents):replay(w.id,confirmedEvents);return [w.id,p.status,String(p.reviewCount),String(p.correctCount),String(p.incorrectCount),p.lastReviewed||'',p.nextReview||'',String(p.intervalDays)]});if(progressRows.length)await request("'Review Progress'!A2:H"+(progressRows.length+1),{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:progressRows})});await db.transaction('rw',db.words,db.events,db.meta,async()=>{const old=await db.words.toArray();const favorites=new Map(old.map(w=>[w.id,w.favorite]));await db.words.bulkPut(words.map(w=>({...w,favorite:favorites.get(w.id)||false})));await db.events.bulkPut(merged);await setMeta('lastSync',new Date().toISOString());await setMeta('cloudEventIds',JSON.stringify([...confirmedIds]))});return {words:words.length,uploaded:pending.length}}
+export function parseEvents(rows:string[][]):ReviewEvent[]{return rows.slice(1).filter(r=>r[0]&&r[1]).map(r=>({eventId:r[0],wordId:r[1],at:r[2],mode:r[3]==='quiz'?'quiz':'flashcard',rating:(['Again','Hard','Good','Easy'].includes(r[4])?r[4]:'Again') as ReviewEvent['rating'],correct:r[5]==='TRUE'||r[5]==='true',deviceId:r[6]||'',algorithm:r[7]==='fsrs-v1'?'fsrs-v1':'srs-v1',quizType:r[8]||undefined,questionId:r[9]||undefined,responseTimeMs:r[10]?Number(r[10]):undefined,selectedAnswer:r[11]||undefined,correctAnswer:r[12]||undefined,sessionId:r[13]||undefined}))}
+export const eventRow=(e:ReviewEvent,v2:boolean)=>{const row=[e.eventId,e.wordId,e.at,e.mode,e.rating,String(e.correct).toUpperCase(),e.deviceId,e.algorithm];return v2?[...row,e.quizType||'',e.questionId||'',e.responseTimeMs===undefined?'':String(e.responseTimeMs),e.selectedAnswer||'',e.correctAnswer||'',e.sessionId||'']:row}
+async function syncSettings(v2:boolean){
+  if(!v2)return Number(await getMeta('desiredRetention')||'.9')
+  const settings=await read("'Learning Settings'!A:F")
+  if(settings[0]?.join('|')!==LEARNING_SETTINGS_HEADERS.join('|'))throw new Error('Learning Settings schema mismatch')
+  const row=settings[1]||[],version=Number(row[0]),revision=Number(row[5])
+  if(row[1]!=='fsrs-v1')throw new Error('Learning Settings algorithm mismatch')
+  const savedRevision=Number(await getMeta('settingsRevision')||'0'),dirty=(await getMeta('settingsDirty'))==='true'
+  const decision=planSettingsSync(version,revision,savedRevision,dirty)
+  if(decision==='conflict')throw new Error('Learning Settings revision conflict; local settings were kept')
+  if(dirty){
+    const maxNew=Number(await getMeta('maxNew')||row[2]||15),retention=Number(await getMeta('desiredRetention')||row[3]||.9)
+    const next=['2','fsrs-v1',String(maxNew),String(retention),new Date().toISOString(),String(revision+1)]
+    const latest=await read("'Learning Settings'!A:F")
+    if(latest[1]?.join('|')!==row.join('|'))throw new Error('Learning Settings revision conflict; local settings were kept')
+    await request("'Learning Settings'!A2:F2",{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:[next]})})
+    await setMeta('settingsRevision',String(revision+1));await setMeta('settingsDirty','false');return retention
+  }
+  await setMeta('maxNew',row[2]||'15');await setMeta('desiredRetention',row[3]||'.9');await setMeta('settingsRevision',String(revision))
+  return Number(row[3]||'.9')
+}
+async function syncOnce(){
+  if(!navigator.onLine)throw new Error('Offline; records remain on this device')
+  await waitForLearningSettings()
+  if(!token)await authorize()
+  const [vRows,lRows]=await Promise.all([read('Vocabulary!A:S'),read("'Review Logs'!A:N")])
+  if(vRows[0]?.slice(0,17).join('|')!==HEADERS.join('|'))throw new Error('Vocabulary schema mismatch; sync stopped')
+  if(vRows[0].length>17&&vRows[0].join('|')!==VOCABULARY_HEADERS.join('|'))throw new Error('Vocabulary extended schema mismatch; sync stopped')
+  const logHeader=lRows[0]||[]
+  const v2=logHeader.length>=REVIEW_LOG_HEADERS.length&&REVIEW_LOG_HEADERS.every((h,i)=>logHeader[i]===h)
+  if(v2&&vRows[0].join('|')!==VOCABULARY_HEADERS.join('|'))throw new Error('Vocabulary v2 migration is incomplete; sync stopped')
+  if(v2)await validateCollectionsSchema({read})
+  if(logHeader[7]&&logHeader[7]!=='Algorithm Version')throw new Error('Review Logs column H is occupied; sync stopped')
+  if(logHeader.length>8&&!v2)throw new Error('Review Logs extended schema mismatch; sync stopped')
+  if(!logHeader[7])await request("'Review Logs'!H1",{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:[['Algorithm Version']]})})
+  const retention=await syncSettings(v2)
+  const words=vRows.slice(1).filter(r=>r[0]).map(fromRow)
+  const cloudEvents=parseEvents(lRows),local=await db.events.toArray(),pending=eventsToUpload(local,cloudEvents)
+  if(pending.length)await append(v2?"'Review Logs'!A:N":REVIEW_LOGS_RANGE,pending.map(e=>eventRow(e,v2)))
+  const confirmed=await read(v2?"'Review Logs'!A:N":REVIEW_LOGS_RANGE)
+  const confirmedEvents=parseEvents(confirmed),confirmedIds=new Set(confirmedEvents.map(e=>e.eventId))
+  const merged=uniqueEvents([...confirmedEvents,...local])
+  const progressRows=words.map(w=>{const p=replayFsrs(w.id,confirmedEvents,retention);return [w.id,p.status,String(p.reviewCount),String(p.correctCount),String(p.incorrectCount),p.lastReviewed||'',p.nextReview||'',String(p.intervalDays)]})
+  if(progressRows.length)await request("'Review Progress'!A2:H"+(progressRows.length+1),{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:progressRows})})
+  await db.transaction('rw',db.words,db.events,db.meta,async()=>{const old=await db.words.toArray();const favorites=new Map(old.map(w=>[w.id,w.favorite]));await db.words.bulkPut(words.map(w=>({...w,favorite:favorites.get(w.id)||false})));await db.events.bulkPut(merged);await setMeta('lastSync',new Date().toISOString());await setMeta('cloudEventIds',JSON.stringify([...confirmedIds]))})
+  const collections=v2?await syncCollections({read,put:async(range,row)=>{await request(range,{valueInputOption:'RAW'},{method:'PUT',body:JSON.stringify({values:[row]})})},append:async(range,row)=>append(range,[row])}):{written:0,conflicts:[]}
+  return {words:words.length,uploaded:pending.length,collections}
+}
+let syncInFlight:ReturnType<typeof syncOnce>|undefined
+export function sync(){if(!syncInFlight)syncInFlight=syncOnce().finally(()=>{syncInFlight=undefined});return syncInFlight}
 export async function pendingCount(){const saved=JSON.parse(await getMeta('cloudEventIds')||'[]') as string[];const ids=new Set(saved);return (await db.events.toArray()).filter(e=>!ids.has(e.eventId)).length}
+export async function resolveSettingsConflict(choice:'cloud'|'local'){
+  if(!token)await authorize()
+  const rows=await read("'Learning Settings'!A:F")
+  if(rows[0]?.join('|')!==LEARNING_SETTINGS_HEADERS.join('|')||Number(rows[1]?.[0])!==2)throw new Error('Learning Settings schema mismatch')
+  const revision=Number(rows[1]?.[5])
+  if(!Number.isInteger(revision)||revision<1)throw new Error('Learning Settings revision mismatch')
+  if(choice==='cloud'){
+    await setMeta('maxNew',rows[1][2]);await setMeta('desiredRetention',rows[1][3]);await setMeta('settingsRevision',String(revision));await setMeta('settingsDirty','false')
+    return
+  }
+  await setMeta('settingsRevision',String(revision));await setMeta('settingsDirty','true')
+  await syncSettings(true)
+}
+
+export type {SettingsMigrationReport} from './migration'
+export async function dryRunSettingsMigration():Promise<SettingsMigrationReport>{
+  if(!navigator.onLine)throw new Error('目前離線，無法檢查雲端資料表')
+  if(!token)await authorize()
+  const response=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}?fields=sheets.properties.title`,{headers:{Authorization:`Bearer ${token}`}})
+  if(response.status===401){token='';throw new Error('Google 授權已過期，請重新登入後再檢查')}
+  if(!response.ok)throw new Error(`讀取試算表結構失敗：${await googleErrorMessage(response)}`)
+  const metadata=await response.json() as {sheets?:{properties?:{title?:string}}[]}
+  const titles=new Set(metadata.sheets?.map(sheet=>sheet.properties?.title).filter((title):title is string=>Boolean(title))||[])
+  const ranges:[string,string][]=[['Vocabulary','Vocabulary!A:S'],['Review Logs',"'Review Logs'!A:N"],['Review Progress',"'Review Progress'!A:H"],['Learning Settings',"'Learning Settings'!A:F"],['Favorites','Favorites!A:D'],['Study Lists',"'Study Lists'!A:F"],['Study List Items',"'Study List Items'!A:E"]]
+  const entries=await Promise.all(ranges.filter(([title])=>titles.has(title)).map(async([title,range])=>[title,await read(range)] as const))
+  const snapshot:SheetSnapshot=Object.fromEntries(entries)
+  return planSchemaMigration(snapshot)
+}
